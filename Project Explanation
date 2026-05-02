@@ -1,0 +1,545 @@
+# Spring Boot Project Report
+## Book Author Manager — CRUD Application
+**Student Submission | Spring Boot with JPA, JSP & Unit Testing**
+
+---
+
+## 1. Introduction
+
+For this project, I chose to build a **Library Management System** that manages two entities: **Authors** and **Books**. I selected this domain because the relationship between them is natural and clearly demonstrates a real-world One-to-Many relationship — one author can write many books, but each book belongs to exactly one author.
+
+The application is built using:
+- **Spring Boot 3.2.5** (MVC + Data JPA)
+- **H2 In-Memory Database** (auto-created tables)
+- **JSP + JSTL** for the view layer
+- **JUnit 5 + Mockito** for testing
+- **Bean Validation (Jakarta)** for input validation
+
+---
+
+## 2. Entity Relationship Design
+
+### 2.1 Entities Chosen
+
+I chose **Author** and **Book** as my two entities. The design reflects a real library catalog where authors and their works are tracked together.
+
+### 2.2 ER Diagram
+
+```
++------------------+          +-------------------------+
+|     authors      |          |         books           |
++------------------+          +-------------------------+
+| id (PK, AUTO)    |◄────┐    | id (PK, AUTO)           |
+| name       VARCHAR|     │    | title       VARCHAR     |
+| nationality VARCHAR|    └────| author_id (FK)          |
+| birth_year  INT   |          | isbn        VARCHAR(UNIQUE)|
+| bio         TEXT  |          | publication_year INT    |
++------------------+          | genre       VARCHAR     |
+                               | price       DOUBLE      |
+                               +-------------------------+
+```
+
+**Relationship:** `Author` → `Book` is **One-to-Many**  
+**Inverse:** `Book` → `Author` is **Many-to-One**
+
+### 2.3 JPA Annotations Used
+
+| Annotation | Purpose |
+|---|---|
+| `@Entity` | Marks the class as a JPA entity / database table |
+| `@Table(name="authors")` | Maps to a specific table name |
+| `@Id` | Marks the primary key field |
+| `@GeneratedValue(strategy = IDENTITY)` | Auto-increments the ID |
+| `@OneToMany(mappedBy="author", cascade=ALL)` | Author owns the relationship; cascades all operations |
+| `@ManyToOne(fetch=LAZY)` | Book references its Author; lazy-loaded for performance |
+| `@JoinColumn(name="author_id")` | Defines the foreign key column in books table |
+| `@Column(unique=true)` | Enforces ISBN uniqueness at the database level |
+
+### 2.4 Entity Class Highlights
+
+**Author.java** (One side):
+```java
+@Entity
+@Table(name = "authors")
+public class Author {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @NotBlank(message = "Author name is required")
+    @Column(name = "name", nullable = false)
+    private String name;
+
+    @OneToMany(mappedBy = "author",
+               cascade = CascadeType.ALL,
+               orphanRemoval = true,
+               fetch = FetchType.LAZY)
+    private List<Book> books = new ArrayList<>();
+    // ...
+}
+```
+
+**Book.java** (Many side):
+```java
+@Entity
+@Table(name = "books",
+       uniqueConstraints = @UniqueConstraint(columnNames = "isbn"))
+public class Book {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @NotBlank(message = "Book title is required")
+    private String title;
+
+    @Column(unique = true, nullable = false)
+    private String isbn;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "author_id", nullable = false)
+    private Author author;
+    // ...
+}
+```
+
+---
+
+## 3. Implementation Details
+
+### 3.1 Populating the Database
+
+I used a `CommandLineRunner` bean inside a `@Configuration` class (`DataInitializer.java`) that runs at application startup and seeds **10 authors** and **10 books**.
+
+```java
+@Bean
+public CommandLineRunner loadData(AuthorRepository authorRepo, BookRepository bookRepo) {
+    return args -> {
+        Author a1 = authorRepo.save(new Author("George Orwell", "British", 1903,
+                "Known for dystopian fiction."));
+        Author a2 = authorRepo.save(new Author("J.K. Rowling", "British", 1965,
+                "Author of the Harry Potter series."));
+        // ... 8 more authors
+
+        bookRepo.save(new Book("1984", "978-0451524935", 1949, "Dystopian", 9.99, a1));
+        bookRepo.save(new Book("Animal Farm", "978-0451526342", 1945, "Satire", 7.99, a1));
+        bookRepo.save(new Book("Harry Potter", "978-0439708180", 1997, "Fantasy", 12.99, a2));
+        // ... 7 more books
+    };
+}
+```
+
+This approach was chosen over `data.sql` because it lets me use the JPA entity objects directly, ensuring relationships (foreign keys) are set correctly without worrying about SQL insert order.
+
+---
+
+### 3.2 Repository Layer
+
+Both repositories extend `JpaRepository<Entity, Long>`, which provides `findAll()`, `findById()`, `save()`, and `delete()` for free.
+
+**AuthorRepository.java:**
+```java
+@Repository
+public interface AuthorRepository extends JpaRepository<Author, Long> {
+
+    // Find authors with at least one book (JPQL JOIN)
+    @Query("SELECT DISTINCT a FROM Author a JOIN a.books b")
+    List<Author> findAuthorsWithBooks();
+
+    // Keyword search by name
+    @Query("SELECT a FROM Author a WHERE LOWER(a.name) LIKE LOWER(CONCAT('%', :keyword, '%'))")
+    List<Author> searchByName(@Param("keyword") String keyword);
+}
+```
+
+**BookRepository.java — Key Inner Join Query:**
+```java
+@Query("SELECT new com.library.dto.BookAuthorDTO(" +
+       "b.id, b.title, b.isbn, b.publicationYear, b.genre, b.price, " +
+       "a.id, a.name, a.nationality) " +
+       "FROM Book b INNER JOIN b.author a " +
+       "ORDER BY a.name ASC, b.title ASC")
+List<BookAuthorDTO> findAllBooksWithAuthors();
+```
+
+This is the **custom INNER JOIN query** between both entities. It returns a projection DTO (`BookAuthorDTO`) rather than raw entities, which gives me exactly the columns I need for the Books list view without loading unnecessary associations.
+
+---
+
+### 3.3 Service Layer
+
+Services sit between the controller and repository layers and contain all business logic.
+
+**AuthorService.java — Core methods:**
+```java
+@Service
+@Transactional
+public class AuthorService {
+
+    private final AuthorRepository authorRepository;
+
+    // Constructor injection
+    public AuthorService(AuthorRepository authorRepository) {
+        this.authorRepository = authorRepository;
+    }
+
+    public Author getAuthorById(Long id) {
+        return authorRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Author", id));
+    }
+
+    public Author updateAuthor(Long id, Author updatedAuthor) {
+        Author existing = getAuthorById(id); // throws if not found
+        existing.setName(updatedAuthor.getName());
+        existing.setNationality(updatedAuthor.getNationality());
+        existing.setBirthYear(updatedAuthor.getBirthYear());
+        existing.setBio(updatedAuthor.getBio());
+        return authorRepository.save(existing);
+    }
+}
+```
+
+**BookService.java — Exception handling for duplicate ISBN:**
+```java
+public Book saveBook(Book book, Long authorId) {
+    Author author = authorService.getAuthorById(authorId);
+
+    // Check for duplicate ISBN before hitting the database constraint
+    bookRepository.findByIsbn(book.getIsbn()).ifPresent(existing -> {
+        throw new DuplicateResourceException(
+            "A book with ISBN '" + book.getIsbn() + "' already exists.");
+    });
+
+    book.setAuthor(author);
+    try {
+        return bookRepository.save(book);
+    } catch (DataIntegrityViolationException e) {
+        throw new DuplicateResourceException("Data integrity violation: "
+            + e.getMostSpecificCause().getMessage());
+    }
+}
+```
+
+I handle the duplicate check at two levels:
+1. **Before saving** — using `findByIsbn()` for a user-friendly error message.
+2. **On save** — catching `DataIntegrityViolationException` as a fallback (race condition safety).
+
+---
+
+### 3.4 CREATE Operation
+
+**Controller Method — POST /books/save:**
+```java
+@PostMapping("/save")
+public String saveBook(@Valid @ModelAttribute("book") Book book,
+                       BindingResult bindingResult,
+                       @RequestParam("authorId") Long authorId,
+                       Model model,
+                       RedirectAttributes redirectAttributes) {
+
+    if (bindingResult.hasErrors()) {
+        // Return to form with validation errors
+        model.addAttribute("authors", authorService.getAllAuthors());
+        model.addAttribute("pageTitle", "Add New Book");
+        return "books/form";
+    }
+
+    try {
+        bookService.saveBook(book, authorId);
+        redirectAttributes.addFlashAttribute("successMessage",
+            "Book '" + book.getTitle() + "' added successfully!");
+    } catch (DuplicateResourceException e) {
+        model.addAttribute("errorMessage", e.getMessage());
+        model.addAttribute("authors", authorService.getAllAuthors());
+        return "books/form"; // stay on form, show error
+    }
+    return "redirect:/books"; // PRG pattern
+}
+```
+
+**JSP Form snippet (books/form.jsp):**
+```jsp
+<form:form method="post" action="${formAction}" modelAttribute="book">
+
+    <div class="form-group">
+        <label class="form-label">Book Title *</label>
+        <form:input path="title" cssClass="form-control"
+                    placeholder="e.g. Pride and Prejudice"/>
+        <form:errors path="title" cssClass="form-error" element="div"/>
+    </div>
+
+    <div class="form-group">
+        <label class="form-label">Author *</label>
+        <select name="authorId" class="form-control" required>
+            <option value="">— Select an Author —</option>
+            <c:forEach var="author" items="${authors}">
+                <option value="${author.id}"
+                    <c:if test="${author.id == selectedAuthorId}">selected</c:if>>
+                    ${author.name} (${author.nationality})
+                </option>
+            </c:forEach>
+        </select>
+    </div>
+
+    <button type="submit" class="btn btn-primary">${submitLabel}</button>
+</form:form>
+```
+
+> **Screenshot placeholder:** *Add Book form with dark theme, fields: Title, ISBN, Year, Genre, Price, Author dropdown.*
+
+---
+
+### 3.5 READ Operation (with Inner Join)
+
+The Books list page is powered by the custom JPQL inner join query. The controller fetches `List<BookAuthorDTO>` and binds it to the view:
+
+**Controller:**
+```java
+@GetMapping
+public String listBooks(Model model) {
+    model.addAttribute("bookAuthorList", bookService.getAllBooksWithAuthors());
+    model.addAttribute("pageTitle", "All Books");
+    return "books/list";
+}
+```
+
+**JSP Table (books/list.jsp):**
+```jsp
+<c:forEach var="item" items="${bookAuthorList}" varStatus="status">
+    <tr>
+        <td>${status.count}</td>
+        <td>${item.bookTitle}</td>
+        <td>${item.authorName}</td>
+        <td>${item.isbn}</td>
+        <td>${item.publicationYear}</td>
+        <td><span class="badge badge-genre">${item.genre}</span></td>
+        <td><span class="price-tag">$${item.price}</span></td>
+        <td><span class="badge badge-nationality">${item.authorNationality}</span></td>
+        <td>
+            <a href="/books/${item.bookId}/edit" class="btn btn-secondary btn-sm">Edit</a>
+        </td>
+    </tr>
+</c:forEach>
+```
+
+EL (Expression Language) is used throughout to access DTO properties cleanly with `${item.bookTitle}` etc.
+
+> **Screenshot placeholder:** *Books table showing Title, Author, ISBN, Year, Genre, Price, Nationality columns — all from a single INNER JOIN query.*
+
+---
+
+### 3.6 UPDATE Operation
+
+The update flow uses the **same shared JSP form** as the Create operation — only the `formAction` and `submitLabel` model attributes differ. The controller pre-populates the form with the existing data:
+
+**Controller — Show Edit Form:**
+```java
+@GetMapping("/{id}/edit")
+public String showEditBookForm(@PathVariable Long id, Model model,
+                               RedirectAttributes redirectAttributes) {
+    try {
+        Book book = bookService.getBookById(id);
+        model.addAttribute("book", book);
+        model.addAttribute("authors", authorService.getAllAuthors());
+        model.addAttribute("selectedAuthorId", book.getAuthor().getId());
+        model.addAttribute("pageTitle", "Edit Book");
+        model.addAttribute("formAction", "/books/" + id + "/update");
+        model.addAttribute("submitLabel", "Update Book");
+        return "books/form";
+    } catch (ResourceNotFoundException e) {
+        redirectAttributes.addFlashAttribute("errorMessage", e.getMessage());
+        return "redirect:/books";
+    }
+}
+```
+
+**Controller — Handle Update Submit:**
+```java
+@PostMapping("/{id}/update")
+public String updateBook(@PathVariable Long id,
+                         @Valid @ModelAttribute("book") Book book,
+                         BindingResult bindingResult,
+                         @RequestParam("authorId") Long authorId,
+                         Model model,
+                         RedirectAttributes redirectAttributes) {
+    if (bindingResult.hasErrors()) {
+        model.addAttribute("authors", authorService.getAllAuthors());
+        return "books/form";
+    }
+    try {
+        bookService.updateBook(id, book, authorId);
+        redirectAttributes.addFlashAttribute("successMessage", "Book updated successfully!");
+    } catch (DuplicateResourceException e) {
+        model.addAttribute("errorMessage", e.getMessage());
+        model.addAttribute("authors", authorService.getAllAuthors());
+        return "books/form";
+    }
+    return "redirect:/books";
+}
+```
+
+> **Screenshot placeholder:** *Edit Book form pre-filled with existing values, "Update Book" submit button.*
+
+---
+
+### 3.7 Exception Handling
+
+I created two custom exception classes:
+
+```java
+// Thrown when a resource with a given ID is not found
+public class ResourceNotFoundException extends RuntimeException {
+    public ResourceNotFoundException(String resourceType, Long id) {
+        super(resourceType + " not found with id: " + id);
+    }
+}
+
+// Thrown when a duplicate record is detected (e.g. same ISBN)
+public class DuplicateResourceException extends RuntimeException {
+    public DuplicateResourceException(String message) {
+        super(message);
+    }
+}
+```
+
+These are caught in the controller and surfaced to the user as inline error messages inside the form — not as crash pages.
+
+---
+
+### 3.8 Unit Tests
+
+#### Repository Tests (`@DataJpaTest`)
+
+```java
+@DataJpaTest
+class RepositoryTest {
+
+    @Test
+    void testFindAllBooksWithAuthors() {
+        // Uses the inner join custom query
+        List<BookAuthorDTO> result = bookRepository.findAllBooksWithAuthors();
+        assertThat(result).hasSize(3);
+        result.forEach(dto -> {
+            assertThat(dto.getBookTitle()).isNotNull();
+            assertThat(dto.getAuthorName()).isNotNull();
+        });
+    }
+
+    @Test
+    void testDetectDuplicateIsbn() {
+        boolean exists = bookRepository.existsByIsbnAndIdNot("978-0451524935", savedBook2.getId());
+        assertThat(exists).isTrue();
+    }
+}
+```
+
+`@DataJpaTest` spins up an embedded H2 database automatically — no need for a running server.
+
+#### Service Tests (Mockito)
+
+```java
+@ExtendWith(MockitoExtension.class)
+class ServiceTest {
+
+    @Mock  private AuthorRepository authorRepository;
+    @Mock  private BookRepository   bookRepository;
+    @InjectMocks private AuthorService authorService;
+
+    @Test
+    void testSaveBookDuplicateIsbn() {
+        when(authorRepository.findById(1L)).thenReturn(Optional.of(author1));
+        when(bookRepository.findByIsbn("978-0451524935")).thenReturn(Optional.of(book1));
+
+        Book newBook = new Book("Another", "978-0451524935", 2000, "Fiction", 5.0, null);
+
+        assertThatThrownBy(() -> bookService.saveBook(newBook, 1L))
+                .isInstanceOf(DuplicateResourceException.class)
+                .hasMessageContaining("978-0451524935");
+    }
+
+    @Test
+    void testGetAuthorByIdNotFound() {
+        when(authorRepository.findById(99L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> authorService.getAuthorById(99L))
+                .isInstanceOf(ResourceNotFoundException.class)
+                .hasMessageContaining("99");
+    }
+}
+```
+
+A total of **28 unit tests** were written — 12 for repositories, 16 for services.
+
+---
+
+## 4. Challenges Faced and How I Overcame Them
+
+### Challenge 1 — Choosing `@DataJpaTest` vs `@SpringBootTest` for Testing
+
+Initially I wrote all repository tests using `@SpringBootTest`, which loaded the full application context including the `DataInitializer`. This caused tests to fail because the initializer pre-populated data that my test setup didn't expect.
+
+**Solution:** Switched repository tests to `@DataJpaTest`, which loads only the JPA slice (no web layer, no `CommandLineRunner` beans). I also added `deleteAll()` in `@BeforeEach` to ensure a clean slate for every test.
+
+---
+
+### Challenge 2 — Duplicate ISBN at Update Time
+
+When implementing the Update Book feature, I realized a straightforward `findByIsbn()` check would incorrectly flag a book trying to keep its **own** ISBN unchanged.
+
+**Solution:** I wrote a custom query `existsByIsbnAndIdNot(isbn, excludeId)` that returns `true` only if the ISBN belongs to a *different* book:
+
+```java
+@Query("SELECT COUNT(b) > 0 FROM Book b WHERE b.isbn = :isbn AND b.id <> :excludeId")
+boolean existsByIsbnAndIdNot(@Param("isbn") String isbn, @Param("excludeId") Long excludeId);
+```
+
+This correctly allows the book to retain its own ISBN while blocking conflicts with other books.
+
+---
+
+### Challenge 3 — Reusing the Same JSP Form for Add and Edit
+
+Creating separate `add.jsp` and `edit.jsp` files would duplicate a lot of code. However, the form action URL and button label are different for each use case.
+
+**Solution:** I made the form generic by passing `formAction`, `submitLabel`, and `selectedAuthorId` as model attributes from the controller. The JSP uses `${formAction}` and `${submitLabel}` — so a single `form.jsp` handles both Create and Update cleanly.
+
+---
+
+### Challenge 4 — JPQL Inner Join Returning Entity vs DTO
+
+My first attempt at the inner join returned `List<Object[]>` (raw arrays), which was ugly to work with in the JSP (`${item[0]}`, `${item[1]}`...) and easy to break.
+
+**Solution:** I created a `BookAuthorDTO` class with a matching JPQL constructor expression:
+```java
+SELECT new com.library.dto.BookAuthorDTO(
+    b.id, b.title, b.isbn, b.publicationYear, b.genre, b.price,
+    a.id, a.name, a.nationality)
+FROM Book b INNER JOIN b.author a
+```
+
+This gives strongly typed objects with proper getter names, making the JSP code much cleaner (`${item.bookTitle}`, `${item.authorName}`).
+
+---
+
+### Challenge 5 — LazyInitializationException in JSP
+
+Early in development, my Books list JSP tried to access `book.author.name` on a lazily loaded `Book` entity, causing a `LazyInitializationException` because the Hibernate session had already closed by the time the JSP rendered.
+
+**Solution:** Switched the Books list entirely to use the `BookAuthorDTO` result from the inner join query. Since DTO fields are plain values (not entity proxies), they are fully loaded and session-independent. For the Authors list, I kept `FetchType.LAZY` since the authors page doesn't display book details.
+
+---
+
+## 5. Project Summary
+
+| Component | Details |
+|---|---|
+| Entities | `Author` (One side), `Book` (Many side) |
+| Relationship | One-to-Many / Many-to-One |
+| Custom Queries | 6 (inner join, keyword search, genre filter, etc.) |
+| CRUD operations | Create ✅ Read ✅ Update ✅ Delete ✅ |
+| JSP Pages | 4 (authors/list, authors/form, books/list, books/form) |
+| Unit Tests | 28 total (12 repository, 16 service) |
+| Sample Data | 10 Authors + 10 Books loaded at startup |
+| Exception Handling | DuplicateResourceException, ResourceNotFoundException |
+
